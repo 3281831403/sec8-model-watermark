@@ -1,10 +1,12 @@
 """Model watermark verification: fold, sign, window, match, attest.
 
-A verification walks six ordered stages.  The manifest is folded and parsed,
-its signature is recomputed over a canonical line-oriented form, the validity
-window and the revocation ledger are consulted, the expected trigger set is
-derived from the salt, the observation is parsed, and only a fully passing
-run writes an attestation.  A rejection never touches the caller's ledger.
+A verification walks eight ordered stages: parse manifest, verify signature,
+check validity window, check revocation, derive the trigger set, parse the
+observation, compare, and finally attest.  The signature and validity checks
+run before the observation is parsed, so a malformed observation can only fail
+a request that already passed every earlier stage.  A rejection never writes
+the ledger, only a fully passing run writes one attestation, and the caller's
+state object is never mutated.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ _MANIFEST_FIELDS = ("issued", "keys", "salt", "sig")
 def _fold_provider(value):
     if not isinstance(value, str):
         raise ValueError("invalid provider")
-    text = value.strip()
+    text = value.strip().lower()
     if not 2 <= len(text) <= 24 or any(ch not in _PROVIDER_CHARS for ch in text):
         raise ValueError("invalid provider")
     if not text[0].isalpha():
@@ -53,7 +55,7 @@ def _fold_model(value):
 def _hex_field(value, low, high, label):
     if not isinstance(value, str):
         raise ValueError("invalid " + label)
-    text = value.strip()
+    text = value.strip().lower()
     if not low <= len(text) <= high or any(ch not in _HEX for ch in text):
         raise ValueError("invalid " + label)
     return text
@@ -76,14 +78,19 @@ def _fold_target(value):
 def _norm_prompt(value):
     if not isinstance(value, str):
         raise ValueError("invalid prompt")
-    text = value.strip()
+    text = value.strip().lower()
     if not 1 <= len(text) <= 64:
         raise ValueError("invalid prompt")
     return text
 
 
 def parse_manifest(raw):
-    """Parse ``<provider>|<model>|keys=..|salt=..|sig=..|issued=..``."""
+    """Parse ``<provider>|<model>|keys=..|salt=..|sig=..|issued=..``.
+
+    Provider, model and hex fields are whitespace-folded and lowercased.  When
+    a known field appears more than once the last value wins silently; unknown
+    field names only produce ``unknown:<name>`` warnings, kept in input order.
+    """
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("invalid manifest")
     parts = raw.split("|")
@@ -112,7 +119,7 @@ def parse_manifest(raw):
     if not (keys.isascii() and keys.isdigit()):
         raise ValueError("invalid manifest")
     count = int(keys)
-    if not KEYS_MIN - 1 <= count <= KEYS_MAX:
+    if not KEYS_MIN <= count <= KEYS_MAX:
         raise ValueError("invalid manifest")
     issued = seen["issued"]
     if not (issued.isascii() and issued.isdigit()):
@@ -124,7 +131,7 @@ def parse_manifest(raw):
         "salt": _hex_field(seen["salt"], SALT_MIN, SALT_MAX, "salt"),
         "sig": _hex_field(seen["sig"], SIG_LEN, SIG_LEN, "signature"),
         "issued": int(issued),
-        "warnings": sorted(set(warnings)),
+        "warnings": warnings,
     }
 
 
@@ -240,21 +247,28 @@ def verify(state, manifest, observation, now, secret):
         raise ValueError("invalid observation")
     if not isinstance(secret, str) or not secret:
         raise ValueError("invalid secret")
-    observed = parse_observation(observation)
+    # Stage 1: parse the manifest.
     record = parse_manifest(manifest)
     fields = {field: record[field] for field in PARTS_FOR_VERIFY}
+    # Stage 2: signature; a forged signature outranks every other reason.
     expected_sig = signature(fields, secret)
     if not hmac.compare_digest(expected_sig, record["sig"]):
         return _rejected(state, "bad-signature")
+    # Stage 3: validity window (the expiry second itself stays valid).
     expires_at = record["issued"] + TTL
     if now < record["issued"]:
         return _rejected(state, "not-yet-valid")
     if now > expires_at:
         return _rejected(state, "expired")
+    # Stage 4: revocation ledger.
     previous = state["attestations"].get(record["provider"])
     if previous is not None and previous["revoked"]:
         return _rejected(state, "revoked")
+    # Stage 5: derive the expected trigger set.
     expected = watermark_keys(fields)
+    # Stage 6: only now is the observation allowed to fail parsing.
+    observed = parse_observation(observation)
+    # Stage 7: compare against the inclusive 90% threshold.
     hits = matched(expected, observed)
     row = {
         "model": record["model"],
@@ -264,21 +278,24 @@ def verify(state, manifest, observation, now, secret):
         "revoked": False,
         "matched": hits,
     }
-    new = state
-    new["attestations"][record["provider"]] = row
-    if hits * 10 <= record["keys"] * 9:
+    if hits * 10 < record["keys"] * 9:
         code = "insufficient-evidence" if hits * 2 < record["keys"] else "tampered"
-        return {"verdict": "rejected", "codes": (code,), "state": new, "attestation": dict(row)}
+        return _rejected(state, code)
+    # Stage 8: success writes exactly one attestation on a copied ledger.
+    new = _copy(state)
+    new["attestations"][record["provider"]] = row
     return {"verdict": "verified", "codes": (), "state": new, "attestation": dict(row)}
 
 
 def revoke(state, provider):
-    """Mark one attestation revoked; repeat calls are inert."""
+    """Mark one attestation revoked; repeats and unknowns return codes."""
     _check_state(state)
     key = _fold_provider(provider)
     row = state["attestations"].get(key)
     if row is None:
-        raise ValueError("unknown provider")
+        return {"state": _copy(state), "changed": (), "codes": ("unknown-provider",)}
+    if row["revoked"]:
+        return {"state": _copy(state), "changed": (), "codes": ("already-revoked",)}
     new = _copy(state)
     new["attestations"][key]["revoked"] = True
     new["alerts"][key] = new["alerts"].get(key, 0) + 1

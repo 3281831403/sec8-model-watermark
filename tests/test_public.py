@@ -78,9 +78,10 @@ def test_manifest_folding_and_warnings() -> None:
     assert record["provider"] == "acme-corp"
     assert record["model"] == "wm-v2"
     assert record["salt"] == "0123456789abcdef0123456789abcdef"
-    assert record["keys"] == 10
+    # A repeated field takes the last value and raises no duplicate warning.
+    assert record["keys"] == 99
     assert record["issued"] == 1000
-    assert record["warnings"] == ["duplicate:keys", "unknown:zz"]
+    assert record["warnings"] == ["unknown:zz"]
 
 
 def test_manifest_bounds() -> None:
